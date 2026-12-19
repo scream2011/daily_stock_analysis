@@ -1,0 +1,31 @@
+name: 短线龙头复盘
+
+on:
+  workflow_dispatch:
+    inputs:
+      review_date:
+        description: '复盘日期YYYYMMDD，留空自动取最近交易日'
+        required: false
+        default: ''
+  schedule:
+    - cron: '30 10 * * 1-5'
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install
+        run: pip install akshare pandas requests
+      - name: Run
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          REVIEW_DATE: ${{ inputs.review_date }}
+        run: python scripts/short_term_review.py
