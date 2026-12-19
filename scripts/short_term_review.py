@@ -10,13 +10,13 @@ FEISHU_WEBHOOK_URL = os.environ.get("FEISHU_WEBHOOK_URL", "")
 REVIEW_DATE = os.environ.get("REVIEW_DATE", "").strip()
 
 
-def safe_call(fn, retries=2, **kwargs):
+def safe_call(fn, retries=3, wait=3, **kwargs):
     for i in range(retries):
         try:
             return fn(**kwargs)
         except Exception as e:
-            print("接口失败:", fn.__name__, e)
-            time.sleep(2)
+            print(f"接口失败({i+1}/{retries}):", getattr(fn, "__name__", str(fn)), e)
+            time.sleep(wait)
     return None
 
 
@@ -24,7 +24,7 @@ def get_recent_trade_date():
     if REVIEW_DATE:
         return REVIEW_DATE
     today = dt.date.today()
-    df = safe_call(ak.tool_trade_date_hist_sina)
+    df = safe_call(ak.tool_trade_date_hist_sina, retries=2, wait=2)
     if df is not None and not df.empty:
         dates = [str(x) for x in df["trade_date"].tolist() if str(x) <= str(today)]
         if dates:
@@ -114,7 +114,10 @@ def main():
     zb = safe_call(ak.stock_zt_pool_zbgc_em, date=date)
     dt_pool = safe_call(ak.stock_zt_pool_dtgc_em, date=date)
     prev = safe_call(ak.stock_zt_pool_previous_em, date=date)
-    concepts_df = safe_call(ak.stock_board_concept_name_em)
+    concepts_df = safe_call(ak.stock_board_concept_name_em, retries=2, wait=4)
+
+    if concepts_df is None:
+        print("概念板块接口暂时不可用，跳过概念排行，使用涨停池行业兜底")
 
     zt_count = len(zt) if zt is not None else 0
     zb_count = len(zb) if zb is not None else 0
@@ -177,19 +180,23 @@ def main():
                         "yesterday_boards": y_boards, "industry": ind
                     })
 
-    # 5日线检查
+    # 5日线检查（已改为新版接口 stock_zh_a_hist_em）
     for item in break_high + first_yin:
-        hist = safe_call(
-            ak.stock_zh_a_hist,
-            symbol=item["code"], period="daily",
-            start_date=(dt.date.today() - dt.timedelta(days=20)).strftime("%Y%m%d"),
-            end_date=date, adjust="qfq"
-        )
-        if hist is not None and not hist.empty:
-            closes = hist["收盘"].astype(float).tolist()
-            ma5 = sum(closes[-5:]) / min(5, len(closes))
-            item["ma5"] = round(ma5, 2)
-            item["above_ma5"] = closes[-1] >= ma5
+        try:
+            hist = ak.stock_zh_a_hist_em(
+                symbol=item["code"],
+                period="daily",
+                start_date=(dt.date.today() - dt.timedelta(days=20)).strftime("%Y%m%d"),
+                end_date=date,
+                adjust="qfq"
+            )
+            if hist is not None and not hist.empty:
+                closes = hist["收盘"].astype(float).tolist()
+                ma5 = sum(closes[-5:]) / min(5, len(closes))
+                item["ma5"] = round(ma5, 2)
+                item["above_ma5"] = closes[-1] >= ma5
+        except Exception as e:
+            print("5日线获取失败:", item["code"], e)
 
     concept_top = []
     if concepts_df is not None and not concepts_df.empty:
@@ -203,7 +210,6 @@ def main():
         except Exception as e:
             print("概念排序失败:", e)
 
-    # 用涨停池行业做简单概念归类兜底
     zt_industry_rank = {}
     for x in zt_rows:
         zt_industry_rank[x["industry"]] = zt_industry_rank.get(x["industry"], 0) + 1
@@ -222,7 +228,7 @@ def main():
         "break_high": break_high,
         "first_yin": first_yin,
         "concept_top": concept_top,
-        "note": "概念主线需结合concept_top与涨停股所属行业/名称判断；模式A/B为规则初筛，需结合板块是否主线、是否逻辑核心降级/排除。"
+        "note": "概念主线和模式A/B需要结合所属行业、名称、5日线和板块亏钱效应综合判断。"
     }
 
     if not DEEPSEEK_API_KEY:
