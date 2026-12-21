@@ -305,10 +305,18 @@ item = {
             if pct <= -5:
                 big_loss.append({"code": code, "name": str(r.get("名称", "")), "pct": pct, "industry": str(r.get("所属行业", ""))})
             if y_boards >= 2 and code not in zt_codes:
-                item = {"code": code, "name": str(r.get("名称", "")), "pct_today": pct, "yesterday_boards": y_boards, "industry": str(r.get("所属行业", ""))}
-                break_high.append(item)
-                if -9 <= pct <= -5:
-                    first_yin.append(item)
+    item = {
+        "code": code,
+        "name": str(r.get("名称", "")),
+        "pct_today": pct,
+        "yesterday_boards": y_boards,
+        "industry": str(r.get("所属行业", "")),
+        "main_inflow": fund_flow.get(code, {}).get("main_inflow"),
+        "adjust_days": 1
+    }
+    break_high.append(item)
+    if -9 <= pct <= -5:
+        first_yin.append(item)
 
     # 5日线：多源降级
     ma5_meta = []
