@@ -258,7 +258,7 @@ def main():
     print("复盘日期:", date)
 
     zt, zb, dt_pool, prev, meta = fetch_pools(date)
-
+    fund_flow, fund_flow_source = fetch_fund_flow()
     zt_count = len(zt) if zt is not None else None
     zb_count = len(zb) if zb is not None else None
     dt_count = len(dt_pool) if dt_pool is not None else None
