@@ -121,7 +121,7 @@ def get_ma5(code, date):
 # ---------- 新增：个股主力资金流向 ----------
 def fetch_fund_flow():
     """返回 ({code: {'main_inflow': 元, 'main_ratio': %}}, source)"""
-    df = safe_call(ak.stock_individual_fund_flow_rank, indicator="今日", retries=2, wait=8, label="fund_flow")
+    df = safe_call(ak.stock_fund_flow_individual_rank_em, indicator="今日", retries=2, wait=8, label="fund_flow")
     if df is None or df.empty:
         return {}, "none"
 
