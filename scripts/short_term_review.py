@@ -124,34 +124,39 @@ def get_ma5(code, date):
 # ---------- 3. 概念涨停家数：成分股 ∩ 涨停池，失败用关键词兜底 ----------
 def build_concept_rank(zt, date):
     result = []
+    failed = []
     if zt is None or zt.empty:
         return result, "涨停池为空，无法计算概念"
     zt_codes = set(str(x).zfill(6) for x in zt["代码"].astype(str).tolist())
 
-    # 先拿概念列表（东财）
-    concepts = safe_call(ak.stock_board_concept_name_em, retries=1, wait=8, label="concept_list")
+    concepts = safe_call(ak.stock_board_concept_name_em, retries=2, wait=8, label="concept_list")
     if concepts is not None and not concepts.empty:
-        # 取当日涨幅靠前的30个概念，逐个取成分股做交集（控制请求量）
-        top = concepts.sort_values(by="涨跌幅", ascending=False).head(30)
+        top = concepts.sort_values(by="涨跌幅", ascending=False).head(15)
         for _, row in top.iterrows():
             name = str(row.get("板块名称", ""))
-            try:
-                cons = ak.stock_board_concept_cons_em(symbol=name)
-                cons_codes = set(str(x).zfill(6) for x in cons["代码"].astype(str).tolist()) if cons is not None and "代码" in cons.columns else set()
-                hit = zt_codes & cons_codes
-                if len(hit) >= 2:
-                    # 最高板
-                    sub = zt[zt["代码"].astype(str).str.zfill(6).isin(hit)]
-                    max_board = int(sub["连板数"].max()) if "连板数" in sub.columns else 1
-                    result.append({"name": name, "zt_count": len(hit), "max_board": max_board, "source": "concept_cons∩zt"})
-                time.sleep(1.2)  # 控制频率
-            except Exception as e:
-                print("概念成分失败:", name, str(e)[:100])
+            cons = safe_call(ak.stock_board_concept_cons_em, symbol=name, retries=2, wait=4, label=f"cons:{name}")
+            if cons is None or cons.empty or "代码" not in cons.columns:
+                failed.append(name)
+                time.sleep(1.5)
+                continue
+            cons_codes = set(str(x).zfill(6) for x in cons["代码"].astype(str).tolist())
+            hit = zt_codes & cons_codes
+            if len(hit) >= 2:
+                sub = zt[zt["代码"].astype(str).str.zfill(6).isin(hit)]
+                max_board = int(sub["连板数"].max()) if "连板数" in sub.columns else 1
+                result.append({
+                    "name": name,
+                    "zt_count": len(hit),
+                    "max_board": max_board,
+                    "source": "concept_cons∩zt"
+                })
+            time.sleep(2.0)
+
         if result:
             result.sort(key=lambda x: (-x["zt_count"], -x["max_board"]))
-            return result[:10], "concept_cons∩zt（东财概念成分）"
+            return result[:10], f"concept_cons∩zt（东财概念成分，失败{len(failed)}个）"
 
-    # 兜底：关键词映射涨停股行业/名称
+    # 关键词兜底
     kw = {
         "机器人": ["机器人", "减速器", "灵巧手", "伺服", "空心杯", "丝杠", "宇树"],
         "华为算力": ["华为", "昇腾", "鲲鹏", "算力", "CPO", "液冷", "服务器"],
@@ -169,10 +174,9 @@ def build_concept_rank(zt, date):
         for c, boards in kw_hits.items():
             result.append({"name": c, "zt_count": len(boards), "max_board": max(boards), "source": "keyword_fallback"})
         result.sort(key=lambda x: (-x["zt_count"], -x["max_board"]))
-        return result[:10], "keyword_fallback（关键词映射，非东财成分交集，需人工核对）"
+        return result[:10], f"keyword_fallback（东财概念成分失败{len(failed)}个，需人工核对）"
 
-    return [], "概念数据源均不可用"
-
+    return [], f"概念数据源均不可用（失败{len(failed)}个）"
 
 # ---------- 4. 晋级率本地计算 ----------
 def calc_promotion(prev, zt_codes):
