@@ -37,7 +37,7 @@ def get_recent_trade_date():
     if REVIEW_DATE:
         return REVIEW_DATE
     today = dt.date.today()
-    df = safe_call(ak.tool_trade_date_hist_sina, retries=2, wait=3, label="trade_date")
+    df = safe_call(ak.calendar_trade_date_hist_sina, retries=2, wait=3, label="trade_date")
     if df is not None and not df.empty:
         dates = [str(x) for x in df["trade_date"].tolist() if str(x) <= str(today)]
         if dates:
