@@ -415,6 +415,9 @@ payload["_meta"]["integrity_warnings"] = integrity_warnings
         return
 
     report = resp.json()["choices"][0]["message"]["content"]
+if integrity_warnings:
+    warn_block = "⚠️ 数据完整性警告：\n" + "\n".join(f"- {w}" for w in integrity_warnings) + "\n\n"
+    report = warn_block + report
     print(report)
     send_feishu(report)
 
