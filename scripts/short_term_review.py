@@ -622,4 +622,106 @@ def main():
                 "code": code, "name": str(r.get("名称", "")),
                 "industry": str(r.get("所属行业", "")), "boards": boards,
                 "amount": amount, "amount_yi": round(amount / 1e8, 2) if amount else 0,
-                "seal_money": seal_money, "seal_money_wan": round(seal_m
+                "seal_money": seal_money, "seal_money_wan": round(seal_money / 1e4, 2) if seal_money else 0,
+                "seal_ratio": round(seal_money / amount * 100, 1) if amount else None,
+                "first_time": str(r.get("首次封板时间", "")),
+                "last_time": str(r.get("最后封板时间", "")),
+                "broken_times": int(to_float(r.get("炸板次数", 0))),
+                "main_inflow": ff.get("main_inflow"), "main_ratio": ff.get("main_ratio"),
+                "concept_hits": classify_concept_by_keyword(str(r.get("名称", "")), str(r.get("所属行业", ""))),
+            }
+            zt_rows.append(item)
+            ladders.setdefault(str(boards), []).append(item["name"])
+
+    concept_rank, concept_source, market_ctx = build_concept_rank(zt, zb, dt_pool, date)
+    dt_industry = market_ctx["avoid"]["dt_industry"]
+    zb_industry = market_ctx["avoid"]["zb_industry"]
+    zt_industry_rank = market_ctx["zt_industry_rank"]
+
+    promo_detail = calc_promotion_detail(prev, zt_codes)
+    promo_rate = promo_detail.get("overall")
+    promo_note = promo_detail.get("note")
+
+    break_high, first_yin, big_loss, high_board_feedback = build_mode_candidates(
+        prev, zt_codes, date, concept_rank, fund_flow, dt_industry
+    )
+
+    if not fund_flow and (break_high or first_yin):
+        fund_flow_source = "individual_fallback"
+        fund_flow_note = "排名接口失败，已对候选股逐个兜底"
+
+    highest_board = max([x["boards"] for x in zt_rows], default=0)
+    space_leaders = [x for x in zt_rows if x["boards"] == highest_board]
+    capacity_leaders = sorted(zt_rows, key=lambda x: -x["amount"])[:8]
+
+    integrity_warnings = []
+    if zt_count is None:
+        integrity_warnings.append("涨停池未返回，情绪与梯队不完整")
+    if dt_count is None:
+        integrity_warnings.append("跌停池未返回，亏钱效应不完整")
+    if zb_count is None:
+        integrity_warnings.append("炸板池未返回，炸板率不可用")
+    if prev is None:
+        integrity_warnings.append("昨日涨停池未返回，晋级率/大面名单缺失")
+    if promo_rate is None and prev is not None:
+        integrity_warnings.append(f"晋级率缺失：{promo_note}")
+    if not fund_flow and fund_flow_source == "none":
+        integrity_warnings.append(f"主力资金流缺失：{fund_flow_note}")
+    if concept_source.startswith("关键词"):
+        integrity_warnings.append(f"概念主线为关键词兜底口径：{concept_source}")
+    if not TICKFLOW_API_KEY:
+        integrity_warnings.append("未配置 TICKFLOW_API_KEY，日K第四级兜底未启用")
+    if not HITHINK_FINANCE_API_KEY:
+        integrity_warnings.append("未配置 HITHINK_FINANCE_API_KEY，东财池失败时无同花顺兜底")
+
+    payload = {
+        "date": date, "zt_count": zt_count, "dt_count": dt_count, "zb_count": zb_count,
+        "zb_rate": zb_rate, "promotion_rate": promo_rate, "promotion_note": promo_note,
+        "promotion_detail": promo_detail,
+        "ladders": ladders, "zt_rows": zt_rows[:80],
+        "space_leaders": space_leaders[:10],
+        "capacity_leaders": capacity_leaders,
+        "zt_industry_rank": zt_industry_rank,
+        "dt_industry": dt_industry, "zb_industry": zb_industry,
+        "big_loss": big_loss, "big_loss_status": "missing" if prev is None else ("none" if not big_loss else "ok"),
+        "high_board_feedback": high_board_feedback,
+        "break_high": break_high, "first_yin": first_yin,
+        "first_yin_note": "无符合模式B标的" if not first_yin else f"首阴候选{len(first_yin)}只",
+        "concept_rank": concept_rank, "concept_source": concept_source,
+        "_meta": {
+            "sources": meta, "concept_source": concept_source, "promotion_note": promo_note,
+            "fund_flow_source": fund_flow_source, "fund_flow_note": fund_flow_note,
+            "tickflow_enabled": bool(TICKFLOW_API_KEY), "hithink_enabled": bool(HITHINK_FINANCE_API_KEY),
+            "integrity_warnings": integrity_warnings,
+            "warning": "涨停/炸板/跌停池：东财优先，同花顺兜底；日K：东财→腾讯→新浪→TickFlow；概念：东财成分∩涨停池优先，关键词兜底。"
+        }
+    }
+
+    if not DEEPSEEK_API_KEY:
+        print("缺少 DEEPSEEK_API_KEY")
+        return
+
+    resp = requests.post(
+        "https://api.deepseek.com/chat/completions",
+        headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}", "Content-Type": "application/json"},
+        json={
+            "model": "deepseek-chat", "temperature": 0.1,
+            "messages": [{"role": "system", "content": build_prompt()},
+                         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
+        },
+        timeout=180
+    )
+    if resp.status_code != 200:
+        print("DeepSeek调用失败:", resp.status_code, resp.text[:500])
+        return
+
+    report = resp.json()["choices"][0]["message"]["content"]
+    if integrity_warnings:
+        report = "⚠️ 数据完整性警告：\n" + "\n".join(f"- {w}" for w in integrity_warnings) + "\n\n" + report
+
+    print(report)
+    send_feishu(report)
+
+
+if __name__ == "__main__":
+    main()
