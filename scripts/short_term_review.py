@@ -272,16 +272,20 @@ def main():
             code = str(r.get("代码", "")).zfill(6)
             zt_codes.add(code)
             boards = int(r.get("连板数", 1) or 1)
-            item = {
-                "code": code, "name": str(r.get("名称", "")),
-                "industry": str(r.get("所属行业", "")),
-                "boards": boards,
-                "amount": float(r.get("成交额", 0) or 0),
-                "seal_money": float(r.get("封板资金", 0) or 0),
-                "first_time": str(r.get("首次封板时间", "")),
-                "last_time": str(r.get("最后封板时间", "")),
-                "broken_times": int(r.get("炸板次数", 0) or 0),
-            }
+            ff = fund_flow.get(code, {})
+item = {
+    "code": code,
+    "name": str(r.get("名称", "")),
+    "industry": str(r.get("所属行业", "")),
+    "boards": boards,
+    "amount": float(r.get("成交额", 0) or 0),
+    "seal_money": float(r.get("封板资金", 0) or 0),
+    "first_time": str(r.get("首次封板时间", "")),
+    "last_time": str(r.get("最后封板时间", "")),
+    "broken_times": int(r.get("炸板次数", 0) or 0),
+    "main_inflow": ff.get("main_inflow"),
+    "main_ratio": ff.get("main_ratio"),
+}
             zt_rows.append(item)
             ladders.setdefault(str(boards), []).append(item["name"])
 
