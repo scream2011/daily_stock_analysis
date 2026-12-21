@@ -12,20 +12,15 @@ FEISHU_WEBHOOK_URL = os.environ.get("FEISHU_WEBHOOK_URL", "")
 REVIEW_DATE = os.environ.get("REVIEW_DATE", "").strip()
 SOURCE_PRIORITY = os.environ.get("SHORT_TERM_SOURCE_PRIORITY", "em,tx,sina").split(",")
 
-HEADERS = {"User-Agent": "Mozilla/5.0"}
-
 
 def safe_call(fn, retries=2, wait=5, label="", **kwargs):
     """带退避的重试；东财限流时不疯狂重试"""
-    last_err = None
     for i in range(retries):
         try:
             return fn(**kwargs)
         except Exception as e:
-            last_err = e
             msg = str(e)
-            print(f"[失败 {i+1}/{retries}] {label or getattr(fn,'__name__','')}: {msg[:200]}")
-            # 东财限流关键字：加长等待，避免延长封禁
+            print(f"[失败 {i+1}/{retries}] {label or getattr(fn, '__name__', '')}: {msg[:200]}")
             if any(k in msg for k in ["Push2RateLimitError", "502", "403", "banned", "blocked", "频率"]):
                 time.sleep(wait + random.uniform(3, 6))
             else:
@@ -37,6 +32,7 @@ def get_recent_trade_date():
     if REVIEW_DATE:
         return REVIEW_DATE
     today = dt.date.today()
+    # 已按 AkShare 1.20.45+ 改为 calendar_trade_date_hist_sina
     df = safe_call(ak.calendar_trade_date_hist_sina, retries=2, wait=3, label="trade_date")
     if df is not None and not df.empty:
         dates = [str(x) for x in df["trade_date"].tolist() if str(x) <= str(today)]
@@ -45,10 +41,9 @@ def get_recent_trade_date():
     return today.strftime("%Y%m%d")
 
 
-# ---------- 1. 涨停/炸板/跌停/昨日涨停：东财为主，无备用池则明确标记 ----------
+# ---------- 1. 涨停/炸板/跌停/昨日涨停 ----------
 def fetch_pools(date):
     meta = []
-    # 按顺序加间隔，避免短时间连续锤东财
     zt = safe_call(ak.stock_zt_pool_em, date=date, retries=3, wait=8, label="zt_pool")
     time.sleep(3)
     zb = safe_call(ak.stock_zt_pool_zbgc_em, date=date, retries=2, wait=8, label="zb_pool")
@@ -86,10 +81,8 @@ def fetch_pools(date):
 
 # ---------- 2. 5日线：东财 → 腾讯降级 ----------
 def get_ma5(code, date):
-    """返回 (ma5, above_ma5, source)；失败返回 (None, None, 'none')"""
     code = str(code).zfill(6)
 
-    # 东财优先
     for source in ["em"] + [s for s in SOURCE_PRIORITY if s != "em"]:
         if source == "em":
             try:
@@ -108,7 +101,11 @@ def get_ma5(code, date):
         if source == "tx":
             try:
                 symbol = ("sh" if code.startswith(("6", "9")) else "sz") + code
-                hist = ak.stock_zh_a_hist_tx(symbol=symbol, start_date=(dt.date.today() - dt.timedelta(days=25)).strftime("%Y%m%d"), end_date=date, adjust="qfq")
+                hist = ak.stock_zh_a_hist_tx(
+                    symbol=symbol,
+                    start_date=(dt.date.today() - dt.timedelta(days=25)).strftime("%Y%m%d"),
+                    end_date=date, adjust="qfq"
+                )
                 if hist is not None and len(hist) >= 5:
                     closes = hist["close"].astype(float).tolist()
                     ma5 = sum(closes[-5:]) / 5
@@ -116,11 +113,14 @@ def get_ma5(code, date):
             except Exception as e:
                 print("MA5腾讯失败:", code, str(e)[:120])
 
-        time.sleep(1.5)  # 避免连续锤同一个源
+        time.sleep(1.5)
 
     return None, None, "none"
+
+
+# ---------- 新增：个股主力资金流向 ----------
 def fetch_fund_flow():
-    """返回 {code: {'main_inflow': 元, 'main_ratio': %}}"""
+    """返回 ({code: {'main_inflow': 元, 'main_ratio': %}}, source)"""
     df = safe_call(ak.stock_individual_fund_flow_rank, indicator="今日", retries=2, wait=8, label="fund_flow")
     if df is None or df.empty:
         return {}, "none"
@@ -146,6 +146,7 @@ def fetch_fund_flow():
             ratio = None
         out[code] = {"main_inflow": inflow, "main_ratio": ratio}
     return out, "eastmoney"
+
 
 # ---------- 3. 概念涨停家数：成分股 ∩ 涨停池，失败用关键词兜底 ----------
 def build_concept_rank(zt, date):
@@ -182,7 +183,6 @@ def build_concept_rank(zt, date):
             result.sort(key=lambda x: (-x["zt_count"], -x["max_board"]))
             return result[:10], f"concept_cons∩zt（东财概念成分，失败{len(failed)}个）"
 
-    # 关键词兜底
     kw = {
         "机器人": ["机器人", "减速器", "灵巧手", "伺服", "空心杯", "丝杠", "宇树"],
         "华为算力": ["华为", "昇腾", "鲲鹏", "算力", "CPO", "液冷", "服务器"],
@@ -198,11 +198,17 @@ def build_concept_rank(zt, date):
                 kw_hits.setdefault(c, []).append(int(r.get("连板数", 1) or 1))
     if kw_hits:
         for c, boards in kw_hits.items():
-            result.append({"name": c, "zt_count": len(boards), "max_board": max(boards), "source": "keyword_fallback"})
+            result.append({
+                "name": c,
+                "zt_count": len(boards),
+                "max_board": max(boards),
+                "source": "keyword_fallback"
+            })
         result.sort(key=lambda x: (-x["zt_count"], -x["max_board"]))
         return result[:10], f"keyword_fallback（东财概念成分失败{len(failed)}个，需人工核对）"
 
     return [], f"概念数据源均不可用（失败{len(failed)}个）"
+
 
 # ---------- 4. 晋级率本地计算 ----------
 def calc_promotion(prev, zt_codes):
@@ -278,7 +284,11 @@ def send_feishu(text):
     for i in range(0, len(text), 2800):
         chunk = text[i:i + 2800]
         try:
-            r = requests.post(FEISHU_WEBHOOK_URL, json={"msg_type": "text", "content": {"text": chunk}}, timeout=30)
+            r = requests.post(
+                FEISHU_WEBHOOK_URL,
+                json={"msg_type": "text", "content": {"text": chunk}},
+                timeout=30
+            )
             print("飞书推送状态:", r.status_code, r.text[:200])
         except Exception as e:
             print("飞书推送失败:", e)
@@ -290,87 +300,94 @@ def main():
 
     zt, zb, dt_pool, prev, meta = fetch_pools(date)
     fund_flow, fund_flow_source = fetch_fund_flow()
+
     zt_count = len(zt) if zt is not None else None
     zb_count = len(zb) if zb is not None else None
     dt_count = len(dt_pool) if dt_pool is not None else None
-    zb_rate = round(zb_count / (zt_count + zb_count) * 100, 1) if (zt_count is not None and zb_count is not None and (zt_count + zb_count)) else None
+    zb_rate = round(zb_count / (zt_count + zb_count) * 100, 1) if (
+        zt_count is not None and zb_count is not None and (zt_count + zb_count)
+    ) else None
 
     zt_rows = []
     ladders = {}
     zt_codes = set()
+
     if zt is not None and not zt.empty:
         for _, r in zt.iterrows():
             code = str(r.get("代码", "")).zfill(6)
             zt_codes.add(code)
             boards = int(r.get("连板数", 1) or 1)
             ff = fund_flow.get(code, {})
-item = {
-    "code": code,
-    "name": str(r.get("名称", "")),
-    "industry": str(r.get("所属行业", "")),
-    "boards": boards,
-    "amount": float(r.get("成交额", 0) or 0),
-    "seal_money": float(r.get("封板资金", 0) or 0),
-    "first_time": str(r.get("首次封板时间", "")),
-    "last_time": str(r.get("最后封板时间", "")),
-    "broken_times": int(r.get("炸板次数", 0) or 0),
-    "main_inflow": ff.get("main_inflow"),
-    "main_ratio": ff.get("main_ratio"),
-}
+            item = {
+                "code": code,
+                "name": str(r.get("名称", "")),
+                "industry": str(r.get("所属行业", "")),
+                "boards": boards,
+                "amount": float(r.get("成交额", 0) or 0),
+                "seal_money": float(r.get("封板资金", 0) or 0),
+                "first_time": str(r.get("首次封板时间", "")),
+                "last_time": str(r.get("最后封板时间", "")),
+                "broken_times": int(r.get("炸板次数", 0) or 0),
+                "main_inflow": ff.get("main_inflow"),
+                "main_ratio": ff.get("main_ratio"),
+            }
             zt_rows.append(item)
             ladders.setdefault(str(boards), []).append(item["name"])
 
-    # 亏钱效应：昨日涨停今日跌超5%
     big_loss = []
     break_high = []
     first_yin = []
-    if prev is not None and not prev.empty:
+
+    if prev is not None and not prev.empty and "涨跌幅" in prev.columns:
         for _, r in prev.iterrows():
             code = str(r.get("代码", "")).zfill(6)
             pct = float(r.get("涨跌幅", 0) or 0)
             y_boards = int(r.get("昨日连板数", 0) or 0)
-            if pct <= -5:
-                big_loss.append({"code": code, "name": str(r.get("名称", "")), "pct": pct, "industry": str(r.get("所属行业", ""))})
-            if y_boards >= 2 and code not in zt_codes:
-    item = {
-        "code": code,
-        "name": str(r.get("名称", "")),
-        "pct_today": pct,
-        "yesterday_boards": y_boards,
-        "industry": str(r.get("所属行业", "")),
-        "main_inflow": fund_flow.get(code, {}).get("main_inflow"),
-        "adjust_days": 1
-    }
-    break_high.append(item)
-    if -9 <= pct <= -5:
-        first_yin.append(item)
+            ff = fund_flow.get(code, {})
 
-    # 5日线：多源降级
+            if pct <= -5:
+                big_loss.append({
+                    "code": code,
+                    "name": str(r.get("名称", "")),
+                    "pct": pct,
+                    "industry": str(r.get("所属行业", "")),
+                    "main_inflow": ff.get("main_inflow"),
+                })
+
+            if y_boards >= 2 and code not in zt_codes:
+                item = {
+                    "code": code,
+                    "name": str(r.get("名称", "")),
+                    "pct_today": pct,
+                    "yesterday_boards": y_boards,
+                    "industry": str(r.get("所属行业", "")),
+                    "main_inflow": ff.get("main_inflow"),
+                    "adjust_days": 1,
+                }
+                break_high.append(item)
+                if -9 <= pct <= -5:
+                    first_yin.append(item)
+
     ma5_meta = []
     for item in break_high + first_yin:
         ma5, above, src = get_ma5(item["code"], date)
         if ma5 is not None:
             item["ma5"] = ma5
             item["above_ma5"] = above
-            item["ma5_source"] = src
-        else:
-            item["ma5_source"] = "none"
+        item["ma5_source"] = src
         ma5_meta.append({"code": item["code"], "source": src})
 
-    # 晋级率
     promo_rate, promo_note = calc_promotion(prev, zt_codes)
-
-    # 概念主线
     concept_rank, concept_source = build_concept_rank(zt, date)
 
-    # 排雷方向
     dt_industry = {}
-    if dt_pool is not None and not dt_pool.empty:
+    if dt_pool is not None and not dt_pool.empty and "所属行业" in dt_pool.columns:
         for _, r in dt_pool.iterrows():
             ind = str(r.get("所属行业", "未知"))
             dt_industry[ind] = dt_industry.get(ind, 0) + 1
+
     zb_industry = {}
-    if zb is not None and not zb.empty:
+    if zb is not None and not zb.empty and "所属行业" in zb.columns:
         for _, r in zb.iterrows():
             ind = str(r.get("所属行业", "未知"))
             zb_industry[ind] = zb_industry.get(ind, 0) + 1
@@ -379,12 +396,32 @@ item = {
     for x in zt_rows:
         zt_industry_rank[x["industry"]] = zt_industry_rank.get(x["industry"], 0) + 1
 
+    integrity_warnings = []
+    if zt_count is None:
+        integrity_warnings.append("涨停池未返回，情绪与梯队判断不完整")
+    if dt_count is None:
+        integrity_warnings.append("跌停池未返回，亏钱效应判断不完整（dt_count为null）")
+    if zb_count is None:
+        integrity_warnings.append("炸板池未返回，炸板率不可用")
+    if promo_rate is None:
+        integrity_warnings.append(f"晋级率缺失：{promo_note}")
+    if prev is None:
+        integrity_warnings.append("昨日涨停池未返回，大面/晋级校验缺失")
+    if not fund_flow:
+        integrity_warnings.append("主力资金流接口未返回，逻辑核心标缺资金方向")
+    if concept_source.startswith("keyword_fallback"):
+        integrity_warnings.append("概念主线使用了关键词兜底口径，非东财成分交集，需人工核对")
+
     payload = {
         "date": date,
-        "zt_count": zt_count, "dt_count": dt_count, "zb_count": zb_count, "zb_rate": zb_rate,
-        "promotion_rate": promo_rate, "promotion_note": promo_note,
+        "zt_count": zt_count,
+        "dt_count": dt_count,
+        "zb_count": zb_count,
+        "zb_rate": zb_rate,
+        "promotion_rate": promo_rate,
+        "promotion_note": promo_note,
         "ladders": ladders,
-        "zt_rows": zt_rows[:80],  # 控制体积，保留高位板和部分首板
+        "zt_rows": zt_rows[:80],
         "dt_industry": sorted(dt_industry.items(), key=lambda x: -x[1]),
         "zb_industry": sorted(zb_industry.items(), key=lambda x: -x[1]),
         "zt_industry_rank": sorted(zt_industry_rank.items(), key=lambda x: -x[1])[:10],
@@ -394,36 +431,22 @@ item = {
         "concept_rank": concept_rank,
         "concept_source": concept_source,
         "ma5_meta": ma5_meta[:30],
+        "fund_flow_source": fund_flow_source,
         "_meta": {
             "sources": meta,
             "concept_source": concept_source,
             "promotion_note": promo_note,
+            "fund_flow_source": fund_flow_source,
             "ma5_source_counts": {
                 "eastmoney": sum(1 for x in ma5_meta if x["source"] == "eastmoney"),
                 "tencent": sum(1 for x in ma5_meta if x["source"] == "tencent"),
                 "none": sum(1 for x in ma5_meta if x["source"] == "none"),
             },
-            "warning": "涨停/跌停/炸板池目前依赖东财，若东财限流则对应字段为null；5日线已做腾讯降级；概念已做成分交集+关键词兜底。"
+            "integrity_warnings": integrity_warnings,
+            "warning": "涨停/跌停/炸板池依赖东财；5日线已做腾讯降级；概念已做成分交集+关键词兜底。"
         }
-        "fund_flow_source": fund_flow_source,
     }
-integrity_warnings = []
-if zt_count is None:
-    integrity_warnings.append("涨停池未返回，情绪与梯队判断不完整")
-if dt_count is None:
-    integrity_warnings.append("跌停池未返回，亏钱效应判断不完整（dt_count为null）")
-if zb_count is None:
-    integrity_warnings.append("炸板池未返回，炸板率不可用")
-if promo_rate is None:
-    integrity_warnings.append(f"晋级率缺失：{promo_note}")
-if prev is None:
-    integrity_warnings.append("昨日涨停池未返回，大面/晋级校验缺失")
-if not fund_flow:
-    integrity_warnings.append("主力资金流接口未返回，逻辑核心标缺资金方向")
-if concept_source.startswith("keyword_fallback"):
-    integrity_warnings.append("概念主线使用了关键词兜底口径，非东财成分交集，需人工核对")
 
-payload["_meta"]["integrity_warnings"] = integrity_warnings
     if not DEEPSEEK_API_KEY:
         print("缺少 DEEPSEEK_API_KEY")
         return
@@ -431,19 +454,27 @@ payload["_meta"]["integrity_warnings"] = integrity_warnings
     resp = requests.post(
         "https://api.deepseek.com/chat/completions",
         headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}", "Content-Type": "application/json"},
-        json={"model": "deepseek-chat", "temperature": 0.1,
-              "messages": [{"role": "system", "content": build_prompt()},
-                           {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]},
+        json={
+            "model": "deepseek-chat",
+            "temperature": 0.1,
+            "messages": [
+                {"role": "system", "content": build_prompt()},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}
+            ]
+        },
         timeout=180
     )
+
     if resp.status_code != 200:
         print("DeepSeek调用失败:", resp.status_code, resp.text[:500])
         return
 
     report = resp.json()["choices"][0]["message"]["content"]
-if integrity_warnings:
-    warn_block = "⚠️ 数据完整性警告：\n" + "\n".join(f"- {w}" for w in integrity_warnings) + "\n\n"
-    report = warn_block + report
+
+    if integrity_warnings:
+        warn_block = "⚠️ 数据完整性警告：\n" + "\n".join(f"- {w}" for w in integrity_warnings) + "\n\n"
+        report = warn_block + report
+
     print(report)
     send_feishu(report)
 
