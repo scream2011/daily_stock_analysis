@@ -48,16 +48,38 @@ def get_recent_trade_date():
 # ---------- 1. 涨停/炸板/跌停/昨日涨停：东财为主，无备用池则明确标记 ----------
 def fetch_pools(date):
     meta = []
-    zt = safe_call(ak.stock_zt_pool_em, date=date, retries=2, wait=6, label="zt_pool")
-    zb = safe_call(ak.stock_zt_pool_zbgc_em, date=date, retries=1, wait=6, label="zb_pool")
-    dt_pool = safe_call(ak.stock_zt_pool_dtgc_em, date=date, retries=1, wait=6, label="dt_pool")
-    prev = safe_call(ak.stock_zt_pool_previous_em, date=date, retries=2, wait=6, label="prev_pool")
+    # 按顺序加间隔，避免短时间连续锤东财
+    zt = safe_call(ak.stock_zt_pool_em, date=date, retries=3, wait=8, label="zt_pool")
+    time.sleep(3)
+    zb = safe_call(ak.stock_zt_pool_zbgc_em, date=date, retries=2, wait=8, label="zb_pool")
+    time.sleep(3)
+    dt_pool = safe_call(ak.stock_zt_pool_dtgc_em, date=date, retries=3, wait=12, label="dt_pool")
+    time.sleep(3)
+    prev = safe_call(ak.stock_zt_pool_previous_em, date=date, retries=3, wait=12, label="prev_pool")
 
-    # 如果涨停池东财失败，尝试用腾讯/新浪的涨停统计做兜底标记（只标记缺失，不编造）
     if zt is None or zt.empty:
         meta.append({"field": "涨停池", "status": "东财失败，无备用池源，标记为缺失", "source": "none"})
     else:
-        meta.append({"field": "涨停池", "status": "ok", "source": "eastmoney"})
+        meta.append({"field": "涨停池", "status": f"ok({len(zt)}只)", "source": "eastmoney"})
+
+    if zb is None or zb.empty:
+        meta.append({"field": "炸板池", "status": "东财失败/为空", "source": "none"})
+    else:
+        meta.append({"field": "炸板池", "status": f"ok({len(zb)}只)", "source": "eastmoney"})
+
+    if dt_pool is None or dt_pool.empty:
+        meta.append({"field": "跌停池", "status": "东财失败/为空", "source": "none"})
+    elif "所属行业" not in dt_pool.columns:
+        meta.append({"field": "跌停池", "status": "返回列缺失(无所属行业)", "source": "eastmoney"})
+    else:
+        meta.append({"field": "跌停池", "status": f"ok({len(dt_pool)}只)", "source": "eastmoney"})
+
+    if prev is None or prev.empty:
+        meta.append({"field": "昨日涨停池", "status": "东财失败/为空", "source": "none"})
+    elif "涨跌幅" not in prev.columns or "昨日连板数" not in prev.columns:
+        meta.append({"field": "昨日涨停池", "status": "返回列缺失(涨跌幅/昨日连板数)", "source": "eastmoney"})
+    else:
+        meta.append({"field": "昨日涨停池", "status": f"ok({len(prev)}只)", "source": "eastmoney"})
 
     return zt, zb, dt_pool, prev, meta
 
