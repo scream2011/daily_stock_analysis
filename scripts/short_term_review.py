@@ -379,8 +379,25 @@ item = {
             },
             "warning": "涨停/跌停/炸板池目前依赖东财，若东财限流则对应字段为null；5日线已做腾讯降级；概念已做成分交集+关键词兜底。"
         }
+        "fund_flow_source": fund_flow_source,
     }
+integrity_warnings = []
+if zt_count is None:
+    integrity_warnings.append("涨停池未返回，情绪与梯队判断不完整")
+if dt_count is None:
+    integrity_warnings.append("跌停池未返回，亏钱效应判断不完整（dt_count为null）")
+if zb_count is None:
+    integrity_warnings.append("炸板池未返回，炸板率不可用")
+if promo_rate is None:
+    integrity_warnings.append(f"晋级率缺失：{promo_note}")
+if prev is None:
+    integrity_warnings.append("昨日涨停池未返回，大面/晋级校验缺失")
+if not fund_flow:
+    integrity_warnings.append("主力资金流接口未返回，逻辑核心标缺资金方向")
+if concept_source.startswith("keyword_fallback"):
+    integrity_warnings.append("概念主线使用了关键词兜底口径，非东财成分交集，需人工核对")
 
+payload["_meta"]["integrity_warnings"] = integrity_warnings
     if not DEEPSEEK_API_KEY:
         print("缺少 DEEPSEEK_API_KEY")
         return
