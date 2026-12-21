@@ -119,7 +119,33 @@ def get_ma5(code, date):
         time.sleep(1.5)  # 避免连续锤同一个源
 
     return None, None, "none"
+def fetch_fund_flow():
+    """返回 {code: {'main_inflow': 元, 'main_ratio': %}}"""
+    df = safe_call(ak.stock_individual_fund_flow_rank, indicator="今日", retries=2, wait=8, label="fund_flow")
+    if df is None or df.empty:
+        return {}, "none"
 
+    code_col = "代码" if "代码" in df.columns else None
+    inflow_col = next((c for c in df.columns if "主力净流入" in str(c) and "净额" in str(c)), None)
+    ratio_col = next((c for c in df.columns if "主力净流入" in str(c) and "净占比" in str(c)), None)
+
+    if not code_col or not inflow_col:
+        print("资金流接口列名不符:", list(df.columns)[:10])
+        return {}, "column_mismatch"
+
+    out = {}
+    for _, r in df.iterrows():
+        code = str(r.get(code_col, "")).zfill(6)
+        try:
+            inflow = float(r.get(inflow_col, 0) or 0)
+        except Exception:
+            inflow = 0.0
+        try:
+            ratio = float(r.get(ratio_col, 0) or 0) if ratio_col else None
+        except Exception:
+            ratio = None
+        out[code] = {"main_inflow": inflow, "main_ratio": ratio}
+    return out, "eastmoney"
 
 # ---------- 3. 概念涨停家数：成分股 ∩ 涨停池，失败用关键词兜底 ----------
 def build_concept_rank(zt, date):
