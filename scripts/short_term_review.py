@@ -526,7 +526,13 @@ def build_modes(prev, zt_codes, date, concept_rank, fund_flow, dt_ind):
         pct = to_float(r.get(pct_col, 0))
         y_boards = parse_boards(r.get(board_col, 0))
         ff = fund_flow.get(code, {})
-
+        # 冲突/异常值过滤：今日已涨停的票，prev涨跌幅不应为负；-100等视为脏数据
+if code in zt_codes and pct <= -5:
+    print(f"[数据冲突] {code} {name} 今日涨停池但prev涨跌幅={pct}，按涨停处理并忽略大面")
+    pct = 10.0
+elif pct <= -99:
+    print(f"[数据异常] {code} {name} prev涨跌幅={pct}，已忽略")
+    pct = 0.0
         if pct <= -5:
             big_loss.append({"code": code, "name": name, "pct": pct, "industry": ind, "main_inflow": ff.get("main_inflow")})
         if y_boards >= 2:
