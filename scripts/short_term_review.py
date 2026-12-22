@@ -1,3 +1,4 @@
+A股超短线龙头复盘
 import os
 import re
 import json
@@ -14,6 +15,9 @@ REVIEW_DATE = os.environ.get("REVIEW_DATE", "").strip()
 TICKFLOW_API_KEY = os.environ.get("TICKFLOW_API_KEY", "")
 HITHINK_FINANCE_API_KEY = os.environ.get("HITHINK_FINANCE_API_KEY", "")
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+
+# 日线数据缓存：避免模式A/B逐只调用时重复请求同一只票
+_DAILY_CACHE = {}
 
 
 def safe_call(fn, retries=2, wait=4, label="", **kwargs):
@@ -51,13 +55,23 @@ def norm_code(x):
     return digits.zfill(6) if digits else ""
 
 
+def market_of(code):
+    """修正：北交所(4/8开头)不再被误判为深市"""
+    code = norm_code(code)
+    if code.startswith(("6", "9")):
+        return "SH"
+    if code.startswith(("4", "8")):
+        return "BJ"
+    return "SZ"
+
+
 def to_float(x, default=0.0):
     if x is None or (isinstance(x, float) and pd.isna(x)):
         return default
     if isinstance(x, (int, float)):
         return float(x)
     s = str(x).replace(",", "").replace("%", "").strip()
-    if s in ("", "-", "--", "None", "nan"):
+    if s in ("", "-", "--", "None", "nan", "<NA>"):
         return default
     try:
         return float(s)
@@ -101,7 +115,9 @@ def fmt_time(x):
 
 def get_trade_date():
     if REVIEW_DATE:
-        return REVIEW_DATE
+        # 修正：容忍 "2026-12-22" 等带分隔符写法，统一为 YYYYMMDD
+        cleaned = re.sub(r"\D", "", REVIEW_DATE)[:8]
+        return cleaned if len(cleaned) == 8 else dt.date.today().strftime("%Y%m%d")
     today = dt.date.today()
     df = safe_ak(["calendar_trade_date_hist_sina", "tool_trade_date_hist_sina"], retries=2, wait=3, label="calendar")
     if df is not None and not df.empty and "trade_date" in df.columns:
@@ -132,17 +148,20 @@ def fetch_em_direct(pool_type, date):
         r = requests.get(url, params=params, headers={**HEADERS, "Referer": "https://quote.eastmoney.com/"}, timeout=15)
         if r.status_code != 200:
             return None
-        pool = ((r.json() or {}).get("data") or {}).get("pool") or []
+        payload = r.json() or {}
+        pool = (payload.get("data") or {}).get("pool") or []
         if not pool:
             return None
         rows = []
         for p in pool:
             price_raw = to_float(p.get("p", 0))
+            # push2ex 价格字段为实际价格的1000倍；amount/fund 单位为元
+            last_price = price_raw / 1000 if price_raw > 1000 else price_raw
             rows.append({
                 "代码": norm_code(p.get("c")),
                 "名称": p.get("n", ""),
                 "涨跌幅": to_float(p.get("zdp", 0)),
-                "最新价": price_raw / 1000 if price_raw > 1000 else price_raw,
+                "最新价": last_price,
                 "成交额": to_float(p.get("amount", 0)),
                 "封板资金": to_float(p.get("fund", 0)),
                 "首次封板时间": str(p.get("fbt", "")),
@@ -178,7 +197,8 @@ def fetch_hithink_pool(pool_type, date):
         )
         if r.status_code != 200:
             return None
-        items = (r.json() or {}).get("item") or (r.json() or {}).get("data") or []
+        payload = r.json() or {}  # 修正：只解析一次，避免二次解析异常
+        items = payload.get("item") or payload.get("data") or []
         if not items:
             return None
         rows = []
@@ -205,10 +225,10 @@ def fetch_pools(date):
 
     def one(label, ak_names, direct_type, hs_type):
         df = safe_ak(ak_names, date=date, retries=2, wait=5, label=label)
-        time.sleep(1.2)
         if df is not None and not df.empty:
             meta.append({"field": label, "status": f"ok({len(df)})", "source": "eastmoney"})
             return df
+        time.sleep(1.2)  # 修正：仅在需要兜底时等待
         df2 = fetch_em_direct(direct_type, date) if direct_type else None
         if df2 is not None and not df2.empty:
             meta.append({"field": label, "status": f"push2ex({len(df2)})", "source": "eastmoney_push2ex"})
@@ -231,7 +251,7 @@ def fetch_tickflow(code, days=30):
     if not TICKFLOW_API_KEY:
         return None, "none"
     code = norm_code(code)
-    symbol = f"{code}.{'SH' if code.startswith(('6', '9')) else 'SZ'}"
+    symbol = f"{code}.{market_of(code)}"
     try:
         r = requests.get(
             "https://api.tickflow.org/v1/klines",
@@ -241,11 +261,12 @@ def fetch_tickflow(code, days=30):
         )
         if r.status_code != 200:
             return None, "none"
-        data = (r.json() or {}).get("data") or (r.json() or {}).get("klines") or []
+        payload = r.json() or {}
+        data = payload.get("data") or payload.get("klines") or []
         rows = []
         for k in data:
             d = str(k.get("date") or k.get("time") or k.get("ts") or "")[:10].replace("-", "")
-            c = k.get("close") or k.get("c")
+            c = k.get("close") if k.get("close") is not None else k.get("c")
             if d and c is not None:
                 rows.append({"date": d, "close": float(c)})
         if len(rows) >= 5:
@@ -255,9 +276,17 @@ def fetch_tickflow(code, days=30):
     return None, "none"
 
 
-def get_daily(code, date, days=30):
+def _get_daily_uncached(code, date, days=30):
+    """实际取数逻辑，外部通过 get_daily 加缓存"""
     code = norm_code(code)
-    start = (dt.date.today() - dt.timedelta(days=days)).strftime("%Y%m%d")
+    # 修正：窗口以复盘日期为基准，而非今天（历史复盘时原写法会取错区间）
+    try:
+        end_d = dt.datetime.strptime(date, "%Y%m%d").date()
+    except Exception:
+        end_d = dt.date.today()
+    start = (end_d - dt.timedelta(days=days)).strftime("%Y%m%d")
+    sym = ("sh" if market_of(code) == "SH" else ("bj" if market_of(code) == "BJ" else "sz")) + code
+
     try:
         df = safe_ak("stock_zh_a_hist_em", symbol=code, period="daily", start_date=start, end_date=date, adjust="qfq")
         if df is not None and not df.empty and "收盘" in df.columns:
@@ -270,7 +299,6 @@ def get_daily(code, date, days=30):
         pass
     time.sleep(0.8)
     try:
-        sym = ("sh" if code.startswith(("6", "9")) else "sz") + code
         df = safe_ak("stock_zh_a_hist_tx", symbol=sym, start_date=start, end_date=date, adjust="qfq")
         if df is not None and not df.empty and "close" in df.columns:
             dc = "date" if "date" in df.columns else df.columns[0]
@@ -282,7 +310,6 @@ def get_daily(code, date, days=30):
         pass
     time.sleep(0.8)
     try:
-        sym = ("sh" if code.startswith(("6", "9")) else "sz") + code
         df = safe_ak("stock_zh_a_daily", symbol=sym, start_date=start, end_date=date, adjust="qfq")
         if df is not None and not df.empty and "close" in df.columns:
             dc = "date" if "date" in df.columns else df.columns[0]
@@ -292,7 +319,14 @@ def get_daily(code, date, days=30):
             return out.sort_values("date"), "sina"
     except Exception:
         pass
-    return fetch_tickflow(code)
+    return fetch_tickflow(code, days=days)
+
+
+def get_daily(code, date, days=30):
+    key = (norm_code(code), date, days)
+    if key not in _DAILY_CACHE:
+        _DAILY_CACHE[key] = _get_daily_uncached(code, date, days)
+    return _DAILY_CACHE[key]
 
 
 def enrich(item, date):
@@ -306,8 +340,8 @@ def enrich(item, date):
     item["above_ma5"] = closes[-1] >= ma5
     item["adjust_days"] = item.get("adjust_days", 1)
     return item
-   
-    
+
+
 def parse_fund_df(df, source):
     if df is None or df.empty:
         return {}
@@ -346,7 +380,7 @@ def fetch_ind_fund(codes):
     out = {}
     for code in codes[:15]:
         code = norm_code(code)
-        market = "sh" if code.startswith(("6", "9")) else "sz"
+        market = "sh" if market_of(code) == "SH" else "sz"
         df = None
         for kw in [{"symbol": code, "market": market}, {"stock": code, "market": market}]:
             df = safe_ak(["stock_fund_flow_individual_hist_em", "stock_individual_fund_flow"], retries=1, wait=2, label=f"ind_fund:{code}", **kw)
@@ -385,6 +419,16 @@ def classify_concept(name, industry):
     return [c for c, words in CONCEPT_KEYWORDS.items() if any(w in text for w in words)]
 
 
+def concept_names(concepts, n=5):
+    """修正：概念名带 '(同花顺)' 后缀时，关键词兜底也能匹配主线"""
+    names = set()
+    for x in concepts[:n]:
+        name = str(x["name"])
+        names.add(name)
+        names.add(re.sub(r"[（(][^）)]*[）)]$", "", name).strip())
+    return names
+
+
 def build_concepts(zt, zb, dt_pool, date):
     if zt is None or zt.empty:
         return [], "涨停池为空", [], [], []
@@ -402,7 +446,11 @@ def build_concepts(zt, zb, dt_pool, date):
 
     concepts_df = safe_ak("stock_board_concept_name_em", retries=1, wait=4, label="concept_em")
     if concepts_df is not None and not concepts_df.empty and "板块名称" in concepts_df.columns:
-        top = concepts_df.assign(_p=concepts_df["涨跌幅"].map(to_float)).sort_values("_p", ascending=False).head(15)
+        # 修正：涨跌幅列缺失时不再 KeyError
+        if "涨跌幅" in concepts_df.columns:
+            top = concepts_df.assign(_p=concepts_df["涨跌幅"].map(to_float)).sort_values("_p", ascending=False).head(15)
+        else:
+            top = concepts_df.head(15)
         for _, row in top.iterrows():
             cname = str(row.get("板块名称", ""))
             cons = safe_ak("stock_board_concept_cons_em", symbol=cname, retries=1, wait=2, label=f"cons_em:{cname}")
@@ -423,9 +471,10 @@ def build_concepts(zt, zb, dt_pool, date):
         if ths_df is not None and not ths_df.empty:
             name_col = next((c for c in ths_df.columns if "概念名称" in str(c) or "名称" in str(c)), None)
             if name_col:
-                top_ths = ths_df.head(15)
                 if "涨跌幅" in ths_df.columns:
                     top_ths = ths_df.assign(_p=ths_df["涨跌幅"].map(to_float)).sort_values("_p", ascending=False).head(15)
+                else:
+                    top_ths = ths_df.head(15)
                 for _, row in top_ths.iterrows():
                     cname = str(row.get(name_col, "")).strip()
                     if not cname:
@@ -490,6 +539,8 @@ def calc_promo(prev, zt_codes):
         pct_col = next((c for c in ["涨跌幅", "今日涨跌幅"] if c in prev.columns), None)
         if not board_col:
             return {"overall": None, "by_board": {}, "prev_premium": None, "note": "缺连板数列"}
+        if "代码" not in prev.columns:
+            return {"overall": None, "by_board": {}, "prev_premium": None, "note": "缺代码列"}
         df = prev.copy()
         df["code6"] = df["代码"].map(norm_code)
         df["boards"] = df[board_col].map(parse_boards)
@@ -502,7 +553,8 @@ def calc_promo(prev, zt_codes):
             if len(sub):
                 p = int(sub["is_zt"].sum())
                 by_board[f"{b}进{b+1}"] = {"total": int(len(sub)), "promoted": p, "rate": round(p / len(sub) * 100, 1)}
-        premium = round(df[pct_col].astype(float).mean(), 2) if pct_col else None
+        # 修正：用 to_float 映射处理带 "%" 的字符串，避免 astype(float) 抛错拖垮整个晋级率
+        premium = round(df[pct_col].map(to_float).mean(), 2) if pct_col and len(df) else None
         return {"overall": overall, "by_board": by_board, "prev_premium": premium, "note": f"昨日≥2板{len(high)}只，今日晋级{int(high['is_zt'].sum())}只"}
     except Exception as e:
         return {"overall": None, "by_board": {}, "prev_premium": None, "note": f"晋级计算失败:{e}"}
@@ -516,7 +568,7 @@ def build_modes(prev, zt_codes, date, concept_rank, fund_flow, dt_ind):
     board_col = next((c for c in ["昨日连板数", "连板数"] if c in prev.columns), None)
     if not pct_col or not board_col:
         return break_high, first_yin, big_loss, feedback
-    main_concepts = set(x["name"] for x in concept_rank[:5])
+    main_concepts = concept_names(concept_rank, 5)  # 修正：兼容同花顺后缀
     bad_inds = set(ind for ind, cnt in dt_ind if cnt >= 2)
 
     for _, r in prev.iterrows():
@@ -526,28 +578,37 @@ def build_modes(prev, zt_codes, date, concept_rank, fund_flow, dt_ind):
         pct = to_float(r.get(pct_col, 0))
         y_boards = parse_boards(r.get(board_col, 0))
         ff = fund_flow.get(code, {})
-        # 冲突/异常值过滤：今日已涨停的票，prev涨跌幅不应为负；-100等视为脏数据
-if code in zt_codes and pct <= -5:
-    print(f"[数据冲突] {code} {name} 今日涨停池但prev涨跌幅={pct}，按涨停处理并忽略大面")
-    pct = 10.0
-elif pct <= -99:
-    print(f"[数据异常] {code} {name} prev涨跌幅={pct}，已忽略")
-    pct = 0.0
-        if pct <= -5:
+
+        # ===== 核心修复：原第530-535行缩进丢失，导致第536行 IndentationError =====
+        # 同时修正：不再伪造 pct=10.0 / 0.0（违反"禁止编造数字"），改为打标记后跳过相关判定
+        data_conflict = ""
+        if code in zt_codes and pct <= -5:
+            data_conflict = f"今日在涨停池但昨涨停池涨跌幅={pct}%，已跳过大面/模式判定"
+            print(f"[数据冲突] {code} {name} {data_conflict}")
+        elif pct <= -99:
+            data_conflict = f"昨涨停池涨跌幅={pct}%视为脏数据，已跳过大面/模式判定"
+            print(f"[数据异常] {code} {name} {data_conflict}")
+
+        if pct <= -5 and not data_conflict:
             big_loss.append({"code": code, "name": name, "pct": pct, "industry": ind, "main_inflow": ff.get("main_inflow")})
         if y_boards >= 2:
-            feedback.append({"code": code, "name": name, "yesterday_boards": y_boards, "pct_today": pct, "industry": ind, "still_zt": code in zt_codes})
+            feedback.append({
+                "code": code, "name": name, "yesterday_boards": y_boards,
+                "pct_today": pct, "industry": ind, "still_zt": code in zt_codes,
+                "data_conflict": data_conflict or None,
+            })
 
-        if y_boards >= 2 and code not in zt_codes:
+        if y_boards >= 2 and code not in zt_codes and not data_conflict:
             item = {"code": code, "name": name, "pct_today": pct, "yesterday_boards": y_boards, "industry": ind, "main_inflow": ff.get("main_inflow"), "adjust_days": 1}
             item = enrich(item, date)
             hits = classify_concept(name, ind)
             in_main = any(c in main_concepts for c in hits)
 
             reasons, verdict = [], "符合"
-            if pct < -6 or pct <= -9.5:
+            # 修正：原 `pct < -6 or pct <= -9.5` 中后半句是前半句子集，合并为一个条件
+            if pct < -6:
                 verdict = "不符合"
-                reasons.append(f"断板日涨跌幅{pct:.2f}%超-6%或近跌停")
+                reasons.append(f"断板日涨跌幅{pct:.2f}%差于-6%（近跌停）")
             elif pct < -3:
                 verdict = "降级观察"
                 reasons.append(f"断板日跌幅{pct:.2f}%在-3%~-6%")
@@ -586,8 +647,10 @@ elif pct <= -99:
                 b_item.update({"mode_b_verdict": b_verdict, "mode_b_reasons": b_reasons})
                 first_yin.append(b_item)
 
-    if not fund_flow:
-        fb = fetch_ind_fund([x["code"] for x in break_high + first_yin])
+    # 修正：原写法仅在整个资金流为空时才兜底；改为只要有个股缺主力资金就补
+    missing = [x["code"] for x in break_high + first_yin if x.get("main_inflow") is None]
+    if missing:
+        fb = fetch_ind_fund(missing)
         for x in break_high + first_yin:
             if x["code"] in fb:
                 x["main_inflow"] = fb[x["code"]]["main_inflow"]
@@ -720,7 +783,7 @@ def main():
 
     div_warn = []
     if space_leaders:
-        main_names = set(c["name"] for c in concept_rank[:3])
+        main_names = concept_names(concept_rank, 3)  # 修正：与主线的概念名匹配口径一致
         for sl in space_leaders:
             if sl["broken_times"] >= 3 or (sl.get("seal_ratio") is not None and sl["seal_ratio"] < 3):
                 div_warn.append(f"身位标{sl['name']}({sl['boards']}板)炸板{sl['broken_times']}次，封单占比{sl.get('seal_ratio')}%")
@@ -731,7 +794,7 @@ def main():
     if zt_cnt is None: warns.append("涨停池未返回")
     if dt_cnt is None: warns.append("跌停池未返回")
     if zb_cnt is None: warns.append("炸板池未返回")
-    if prev is None: warns.append("昨日涨停池未返回")
+    if prev is None or (hasattr(prev, "empty") and prev.empty): warns.append("昨日涨停池未返回")
     if promo.get("overall") is None and prev is not None: warns.append(f"晋级率缺失:{promo.get('note')}")
     if fund_src == "none": warns.append(f"主力资金流缺失:{fund_note}")
     elif fund_src != "eastmoney_rank": warns.append(f"资金流兜底:{fund_src}({fund_note})")
@@ -767,7 +830,14 @@ def main():
     if resp.status_code != 200:
         print("DeepSeek失败:", resp.status_code, resp.text[:300])
         return
-    report = resp.json()["choices"][0]["message"]["content"]
+    try:
+        report = resp.json()["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError, ValueError) as e:
+        print("DeepSeek返回格式异常:", e)
+        return
+    if not report or not str(report).strip():
+        print("DeepSeek返回空内容")
+        return
     if warns:
         report = "⚠️ 数据完整性警告：\n" + "\n".join(f"- {w}" for w in warns) + "\n\n" + report
     print(report)
