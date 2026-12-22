@@ -1,4 +1,5 @@
-A股超短线龙头复盘
+# 短线龙头复盘        # 半角 # + 空格
+
 import os
 import re
 import json
