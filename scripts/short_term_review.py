@@ -648,12 +648,24 @@ def send_feishu(text):
     if not FEISHU_WEBHOOK_URL:
         print(text)
         return
-    chunks = [text[i:i + 1500] for i in range(0, len(text), 1500)]
-    total = len(chunks)
-    for idx, chunk in enumerate(chunks, 1):
+    parts, cur = [], ""
+    for line in text.splitlines(True):
+        if len(cur) + len(line) > 2500 and cur:
+            parts.append(cur)
+            cur = line
+        else:
+            cur += line
+    if cur:
+        parts.append(cur)
+    total = len(parts)
+    for idx, chunk in enumerate(parts, 1):
         prefix = f"【{idx}/{total}】\n" if total > 1 else ""
         try:
-            r = requests.post(FEISHU_WEBHOOK_URL, json={"msg_type": "text", "content": {"text": prefix + chunk}}, timeout=30)
+            r = requests.post(
+                FEISHU_WEBHOOK_URL,
+                json={"msg_type": "text", "content": {"text": prefix + chunk}},
+                timeout=30,
+            )
             print(f"飞书 {idx}/{total}:", r.status_code, r.text[:120])
             time.sleep(1.0)
         except Exception as e:
