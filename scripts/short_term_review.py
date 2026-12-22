@@ -569,7 +569,8 @@ def build_modes(prev, zt_codes, date, concept_rank, fund_flow, dt_ind):
     board_col = next((c for c in ["昨日连板数", "连板数"] if c in prev.columns), None)
     if not pct_col or not board_col:
         return break_high, first_yin, big_loss, feedback
-    main_concepts = concept_names(concept_rank, 5)  # 修正：兼容同花顺后缀
+    filtered_concepts = [x for x in concept_rank if x.get("zt_count", 0) >= 3 and x.get("max_board", 0) >= 2]
+    main_concepts = concept_names(filtered_concepts, 5)  # 保留同花顺后缀兼容，同时要求至少3只且最高板≥2
     bad_inds = set(ind for ind, cnt in dt_ind if cnt >= 2)
 
     for _, r in prev.iterrows():
